@@ -18,7 +18,8 @@
 5. [Key Changes Made to the Original Repo](#5-key-changes-made-to-the-original-repo)
 6. [Running Locally with Docker (Without Kubernetes)](#6-running-locally-with-docker-without-kubernetes)
 7. [API Reference](#7-api-reference)
-8. [Clean Up](#8-clean-up)
+8. [Deploying to Kubernetes with Helm](#8-deploying-to-kubernetes-with-helm)
+9. [Clean Up](#9-clean-up)
 
 ---
 
@@ -503,7 +504,292 @@ curl -X DELETE http://localhost:3008/api/person/1; echo
 
 ---
 
-## 8. Clean Up
+## 8. Deploying to Kubernetes with Helm
+
+This section covers deploying the full application to a Kubernetes cluster using Helm.
+
+### Prerequisites
+
+- A running Kubernetes cluster (e.g. [minikube](https://minikube.sigs.k8s.io/), [kind](https://kind.sigs.k8s.io/), or a cloud cluster like GKE/EKS/AKS)
+- [kubectl](https://kubernetes.io/docs/tasks/tools/) configured and pointing to the cluster
+- [Helm v3](https://helm.sh/docs/intro/install/) installed
+
+Verify both are working:
+```bash
+kubectl cluster-info
+helm version
+```
+
+---
+
+### Step 1 — Clone the Repo
+
+```bash
+git clone https://github.com/Harishkiran/helm-samples.git
+cd helm-samples
+git checkout hk
+```
+
+---
+
+### Step 2 — (Optional) Start Minikube
+
+If you are running locally with minikube:
+
+```bash
+minikube start
+```
+
+Enable the ingress addon (needed for routing):
+```bash
+minikube addons enable ingress
+```
+
+---
+
+### Step 3 — Install Traefik Ingress Controller
+
+Traefik acts as the reverse proxy / ingress controller for the cluster. It must be installed before the application chart.
+
+```bash
+helm install traefik-ingress \
+  --version 1.56.1 \
+  --namespace kube-system \
+  stable/traefik \
+  -f helm-deployment/system/traefik-ingress/values.yaml
+```
+
+> **Note:** If the `stable` repo is not added yet, add it first:
+> ```bash
+> helm repo add stable https://charts.helm.sh/stable
+> helm repo update
+> ```
+
+Verify Traefik is running:
+```bash
+kubectl get pods -n kube-system | grep traefik
+```
+
+---
+
+### Step 4 — (Optional) Build and Push Docker Images
+
+If you want to use your own Docker images instead of the pre-built ones from Docker Hub, build and push them:
+
+```bash
+# Company Service
+cd helm-deployment/company-service
+docker build -t <your-dockerhub-username>/k8s-company-service:1.0.9 .
+docker push <your-dockerhub-username>/k8s-company-service:1.0.9
+
+# Person Service
+cd helm-deployment/person-service
+docker build -t <your-dockerhub-username>/k8s-person-service:1.0.9 .
+docker push <your-dockerhub-username>/k8s-person-service:1.0.9
+
+# DB Migration
+cd helm-deployment/db-migrate
+docker build -t <your-dockerhub-username>/k8s-db-migration:1.0.9 .
+docker push <your-dockerhub-username>/k8s-db-migration:1.0.9
+```
+
+Then update [`helm-deployment/company/values.yaml`](helm-deployment/company/values.yaml) with your image repository names.
+
+> If using the default values, the pre-built images `harishkiran/k8s-company-service:1.0.9`, `harishkiran/k8s-person-service:1.0.9`, and `harishkiran/k8s-db-migration:1.0.9` will be pulled from Docker Hub automatically — no build step needed.
+
+---
+
+### Step 5 — Review / Update `values.yaml`
+
+Before deploying, review the key values in [`helm-deployment/company/values.yaml`](helm-deployment/company/values.yaml):
+
+```yaml
+# Database credentials
+database:
+  host: company-db        # Must match the K8s Service name for postgres
+  name: k8s-sample
+  user: postgres
+  password: postgres      # ⚠️ Change for production
+
+# Hostname for Ingress routing
+hostname: localhost       # Change to your domain or minikube IP for external access
+
+# Image tags
+company:
+  image:
+    repository: harishkiran/k8s-company-service
+    tag: 1.0.9
+
+person:
+  image:
+    repository: harishkiran/k8s-person-service
+    tag: 1.0.9
+
+dbMigration:
+  image:
+    repository: harishkiran/k8s-db-migration
+    tag: 1.0.9
+```
+
+---
+
+### Step 6 — Install the Helm Chart
+
+From the root of the repository:
+
+```bash
+helm install company-release helm-deployment/company
+```
+
+This single command deploys **everything** in order:
+1. PostgreSQL Deployment + Service + PersistentVolumeClaim
+2. Company Service Deployment + Service
+3. Person Service Deployment + Service
+4. Traefik Ingress rules
+5. DB Migration Job *(runs as a post-install hook after all the above are ready)*
+
+---
+
+### Step 7 — Monitor the Deployment
+
+Check that all pods come up:
+```bash
+kubectl get pods -w
+```
+
+Expected output (all `Running` or `Completed`):
+```
+NAME                         READY   STATUS      RESTARTS
+company-db-xxxxxxxxx         1/1     Running     0
+company-xxxxxxxxx            1/1     Running     0
+person-xxxxxxxxx             1/1     Running     0
+db-migration-xxxxx           0/1     Completed   0
+```
+
+Check services:
+```bash
+kubectl get services
+```
+
+Check the ingress:
+```bash
+kubectl get ingress
+```
+
+View logs for a specific service:
+```bash
+kubectl logs deployment/company
+kubectl logs deployment/person
+kubectl logs deployment/company-db
+```
+
+View DB migration job logs:
+```bash
+kubectl logs job/db-migration
+```
+
+---
+
+### Step 8 — Access the Services
+
+#### Option A — Via Ingress (if hostname is configured)
+
+If you set `hostname` in `values.yaml` to a real domain or your minikube IP, access via:
+```
+http://<hostname>/api/company
+http://<hostname>/api/person
+```
+
+For minikube, get the IP with:
+```bash
+minikube ip
+```
+Then add an entry to `/etc/hosts`:
+```
+<minikube-ip>  localhost
+```
+
+#### Option B — Port Forward (quickest for local testing)
+
+Bypass the ingress and port-forward directly to the services:
+
+```bash
+# Company Service
+kubectl port-forward service/company 3009:80
+
+# Person Service (in a separate terminal)
+kubectl port-forward service/person 3008:80
+```
+
+Then test:
+```bash
+curl http://localhost:3009/api/company; echo
+curl http://localhost:3008/api/person; echo
+```
+
+**Expected:** `[]` from both ✅
+
+---
+
+### Upgrading the Chart
+
+After making changes to templates or `values.yaml`, upgrade without re-installing:
+
+```bash
+helm upgrade company-release helm-deployment/company
+```
+
+To override a specific value without editing `values.yaml`:
+```bash
+helm upgrade company-release helm-deployment/company \
+  --set company.image.tag=1.1.0 \
+  --set person.image.tag=1.1.0
+```
+
+---
+
+### Checking Helm Release Status
+
+```bash
+# List all releases
+helm list
+
+# Full status of the release
+helm status company-release
+
+# View the rendered Kubernetes manifests without deploying
+helm template company-release helm-deployment/company
+```
+
+---
+
+### Uninstalling the Helm Release
+
+```bash
+helm uninstall company-release
+```
+
+This removes all Kubernetes resources created by the chart. Note: the **PersistentVolumeClaim** may need to be deleted manually to free storage:
+
+```bash
+kubectl delete pvc company-db-pvc
+```
+
+---
+
+### Upgrading Traefik
+
+```bash
+helm upgrade traefik-ingress \
+  --version 1.56.1 \
+  --namespace kube-system \
+  stable/traefik \
+  -f helm-deployment/system/traefik-ingress/values.yaml
+```
+
+---
+
+## 9. Clean Up
 
 ```bash
 # Stop and remove containers
